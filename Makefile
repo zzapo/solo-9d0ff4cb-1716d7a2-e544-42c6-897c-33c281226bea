@@ -14,7 +14,7 @@ BUILD_B := bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 .PHONY: all clean
 
-all: lib/libprobe_a.so lib/libprobe_b.so bin/probe_worker
+all: lib/libprobe_a.so lib/libprobe_b.so bin/probe_worker bin/recorder bin/display
 
 lib bin:
 	mkdir -p $@
@@ -30,6 +30,15 @@ lib/libprobe_b.so: native/probe_b.c native/probe.h | lib
 bin/probe_worker: native/worker.c | bin
 	$(CC) $(CFLAGS) -Wl,--build-id \
 		-I native -o $@ native/worker.c -ldl
+
+# 联调样例：记录机 / 副屏（各自 dlopen 探头插件，逐点换算）
+bin/recorder: native/recorder.c native/joint_common.c native/joint_common.h | bin
+	$(CC) $(CFLAGS) -Wl,--build-id \
+		-I native -o $@ native/recorder.c native/joint_common.c -ldl
+
+bin/display: native/display.c native/joint_common.c native/joint_common.h | bin
+	$(CC) $(CFLAGS) -Wl,--build-id \
+		-I native -o $@ native/display.c native/joint_common.c -ldl
 
 clean:
 	rm -rf lib bin

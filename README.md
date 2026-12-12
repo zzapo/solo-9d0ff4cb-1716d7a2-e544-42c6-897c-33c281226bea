@@ -1,4 +1,4 @@
-# 拉压台测力探头试跑服务
+# 拉压台测力探头试跑/联调服务
 
 ## 背景与问题根因
 
@@ -12,6 +12,9 @@
   “给 A 去皮”实际上改了先装库的零点，B 的换算结果一起被污染。
 
 本服务把该现象做成可重复的**试跑 API**，并提供隔离模式作为对照。
+另有**联调 API**：拉断试样时核实副屏有没有抢走记录机的峰值点——
+记录机与副屏两个 ELF 样例进程共读一条管道 / 分送各收一份，
+逐点由原插件换算，可查两端实读点号、力值与记录机峰值。
 
 ## 规则约定
 
@@ -47,18 +50,22 @@
 ```
 .
 ├── app/                    Python 服务（仅标准库）
-│   ├── server.py           HTTP 服务：POST /api/runs、GET /healthz
+│   ├── server.py           HTTP 服务：试跑 /api/runs + 联调 /api/joint/*
 │   ├── runner.py           probe_worker 子进程编排与请求校验
+│   ├── joint.py            联调会话编排（记录机/副屏进程、共读/分送、积压补显）
 │   └── build_id.py         纯 Python ELF Build ID 读取（服务侧核对）
 ├── native/                 Linux ELF 样例源码
 │   ├── probe.h             插件 ABI
 │   ├── probe_a.c           A 插件（倍率 2，固定 Build ID）
 │   ├── probe_b.c           B 插件（倍率 3，固定 Build ID）
-│   └── worker.c            试跑执行器 probe_worker（dlopen/dlsym/dladdr）
+│   ├── worker.c            试跑执行器 probe_worker（dlopen/dlsym/dladdr）
+│   ├── joint_common.{c,h}  联调公共组件（Build ID 实测、插件装入、行读取）
+│   ├── recorder.c          记录机样例（逐点记录、峰值、不漏不重自校验）
+│   └── display.c           副屏样例（逐点显示、ARM 已读未显示调试钩子）
 ├── lib/                    构建产物：两套 .so
-├── bin/                    构建产物：probe_worker（Linux ELF）
-├── examples/               混跑/隔离请求样例
-├── tests/test_trial.py     16 项端到端测试
+├── bin/                    构建产物：probe_worker / recorder / display（Linux ELF）
+├── examples/               试跑与联调请求样例
+├── tests/                  test_trial.py（试跑 16 项）+ test_joint.py（联调 17 项）
 ├── Makefile
 ├── Dockerfile
 └── docker-compose.yml
@@ -67,10 +74,11 @@
 ## 本地构建与运行
 
 ```bash
-make                          # 构建 lib/*.so 与 bin/probe_worker（Linux ELF）
+make                          # 构建 lib/*.so 与 bin/ 下全部 Linux ELF
 python3 -m app.server         # 启动服务，监听 0.0.0.0:8080
-python3 -m unittest tests.test_trial -v   # 运行测试（16 项）
-bash scripts/demo.sh          # 端到端演示（服务启动后另开终端执行）
+python3 -m unittest discover -s tests -v   # 运行全部测试（33 项）
+bash scripts/demo.sh          # 试跑演示（服务启动后另开终端执行）
+bash scripts/demo_joint.sh    # 联调演示（共读 + 分送暂停/强停/重启）
 ```
 
 ## 通过 Docker Compose 启动
@@ -131,7 +139,79 @@ curl -s -X POST http://127.0.0.1:8080/api/runs \
 
 ### `GET /healthz`
 
-返回 worker 路径与两套插件库的倍率、Build ID（服务侧独立解析 ELF 核对）。
+返回 worker 路径与两套插件库的倍率、Build ID（服务侧独立解析 ELF 核对），
+以及联调样例 `bin/recorder`、`bin/display` 的就绪情况。
+
+## 联调 API（记录机 / 副屏）
+
+拉断试样时，试验员可用联调 API 核实副屏有没有抢走记录机的峰值点。
+每轮联调一个会话：选定**共读 `shared` 或分送 `split`**、**探头 `A`/`B`**
+与**去皮原码 `tare_raw`**；服务启动记录机、副屏两个 ELF 样例进程
+（各自 `dlopen` 同一款原插件并去皮），随后**分批送入原码**，
+**点号从 1 起跨批连续**，力值全部由进程内的原插件换算，
+每笔都带从实际函数地址实测的 `function_build_id`。
+
+- **共读 shared**：两端从**同一条管道**取数，各自 `fstat` 实测管道 inode
+  回报（两者相等即为同一管道）；试验员用 `readers` 按点指定由谁读。
+  例：A 用原码 4 去皮后送入 7、19、10，副屏只读第 2 点 → 副屏力值 30，
+  记录机读到 6、12，峰值 12。
+- **分送 split**：服务把每点分别送达两端。记录机**不等副屏**，按序收齐
+  每批力值（进程内自校验点号连续，**不漏不重**）；副屏正常逐点显示。
+  可 `pause_display` 暂停副屏读取（SIGSTOP），也可
+  `kill_display_after_read` 在副屏**读到指定点但尚未显示**时强停该进程
+  （SIGKILL）。副屏 `resume_display`（SIGCONT）或 `restart_display`
+  （全新进程）后，**无须新输入**即补显积压期间**首次达到最大力值的点**
+  和**末点**，其余略过；**已读未显示的点也算积压**；显示点号全程严格递增。
+
+### `POST /api/joint/sessions` —— 开启一轮联调
+
+```json
+{"mode": "shared", "probe": "A", "tare_raw": 4}
+```
+
+响应即会话快照（见下方查询），含两端 `pid` 与实测 `pipe` inode。
+
+### `POST /api/joint/sessions/<id>/batches` —— 分批送入原码
+
+```json
+{"raw_codes": [7, 19, 10], "readers": ["recorder", "display", "recorder"]}
+```
+
+`readers` 仅共读模式需要（省略时全由记录机读）；分送模式每点两端各收
+一份，不接受 `readers`。响应 `points` 给出每点的点号、实读者与力值。
+
+### `POST /api/joint/sessions/<id>/control` —— 分送控制
+
+```json
+{"action": "pause_display"}
+{"action": "resume_display"}
+{"action": "kill_display_after_read", "point": 9}
+{"action": "restart_display"}
+```
+
+`resume_display` / `restart_display` 的响应 `result.backfilled` 列出本次
+补显的点号。
+
+### `GET /api/joint/sessions/<id>` —— 查询两端实测状态
+
+响应节选（分送、副屏暂停中）：
+
+```json
+{
+  "mode": "split", "probe": "A", "tare_raw": 4, "next_point": 7,
+  "recorder": {"pid": 563, "proc_state": "sleeping",
+               "read_points": [{"point": 1, "force": 6}, "..."],
+               "peak": {"point": 5, "force": 42}},
+  "display":  {"pid": 564, "state": "paused", "proc_state": "stopped",
+               "generation": 1, "read_points": ["..."],
+               "shown_points": [1, 2, 3]},
+  "pipe": {"recorder_inode": 184542001, "display_inode": 184542002, "same": false},
+  "backlog": {"count": 3, "points": [{"point": 4, "raw": 8, "force": 8}, "..."]}
+}
+```
+
+`GET /api/joint/sessions` 列出全部会话；`DELETE /api/joint/sessions/<id>`
+结束联调并回收两个进程。
 
 ## 直接使用 ELF 执行器（不经过服务）
 
@@ -153,4 +233,10 @@ printf 'OP\tB\tconvert\t10\n' \
 - 隔离模式下服务按操作顺序把请求交错分发到两个长驻 worker 进程，
   每路库只 `dlopen` 在自己的进程里，符号经本路句柄解析；
 - 固定 Build ID 通过链接参数 `-Wl,--build-id=0x…` 写入，
-  可用 `readelf -n lib/*.so` 复核。
+  可用 `readelf -n lib/*.so` 复核；
+- 联调侧的记录机/副屏是同一类行协议 ELF 样例：共读时服务把共享管道
+  读端 fd 同时交给两个进程（`pass_fds`），按点发 `READ` 指令指定读者；
+  分送时服务逐点同步投递，副屏的“已读未显示”窗口由其 `ARM` 调试钩子
+  （读到布防点号后、显示前 `raise(SIGSTOP)`）保证，服务随即 SIGKILL 强停；
+  积压与补显（首达最大力值点 + 末点）由服务按记录机的完整力值序列计算，
+  不依赖副屏进程的内存状态，因此强停重启后无须新输入即可补显。

@@ -1,0 +1,4 @@
+{
+  "raw_codes": [7, 19, 10],
+  "readers": ["recorder", "display", "recorder"]
+}

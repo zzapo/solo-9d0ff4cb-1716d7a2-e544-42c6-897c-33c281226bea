@@ -8,9 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY . /app
 
-# 容器内构建 Linux ELF 样例：libprobe_a.so / libprobe_b.so / probe_worker
+# 容器内构建 Linux ELF 样例：libprobe_a.so / libprobe_b.so / probe_worker / recorder / display
 RUN make clean && make \
-    && chmod +x scripts/demo.sh
+    && chmod +x scripts/demo.sh scripts/demo_joint.sh
 
 ENV PROBE_HOST=0.0.0.0 \
     PROBE_PORT=8080
